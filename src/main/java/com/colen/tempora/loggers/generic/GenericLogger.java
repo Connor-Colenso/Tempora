@@ -24,6 +24,8 @@ import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.util.StatCollector;
+import net.minecraft.world.WorldServer;
+import net.minecraftforge.common.DimensionManager;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.common.config.Configuration;
 
@@ -76,6 +78,14 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
     private volatile boolean pruneRequested;
 
     private static volatile boolean loggersStarted;
+
+    // Overworld's levelSaving, set by /save-off and by backup mods (ServerUtilities) while they copy the world. Workers
+    // write nothing then, so a backup gets whole dbs with an empty -wal instead of files changing under it
+    private static volatile boolean worldSavingOff;
+    // Whether the worker is holding events for that right now
+    private volatile boolean holdingEvents;
+    // Past this many held it writes anyway, so a /save-off nobody undoes can't fill the memory
+    private static final int MAX_HELD_EVENTS = 200_000;
 
     // Why this logger can't store events right now, null if it can. Set by the worker, announceFailures tells ops from
     // the server thread since the worker can't safely send chat
@@ -447,12 +457,51 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
 
     private void queueLoop() {
         List<EventInfo> buffer = new ArrayList<>(MAX_EVENTS_PER_BATCH);
+        // Events that came in while world saving was off, oldest first
+        List<EventInfo> held = new ArrayList<>();
+        boolean heldTooMany = false;
         // Due straight away so a server that was down a while catches up on old data first
         long nextPruneTime = 0;
         Exception death = null;
 
         try {
             while (!abandonQueue) {
+                if (!worldSavingOff) heldTooMany = false;
+                if (worldSavingOff && !heldTooMany && !shuttingDownDatabaseThread) {
+                    if (!holdingEvents) {
+                        // Whatever's in the -wal goes into the .db now, nothing else gets written till saving is back
+                        databaseManager.checkpoint();
+                        holdingEvents = true;
+                    }
+                    // Keeps emptying the queue into memory, a full queue would freeze the server
+                    try {
+                        EventInfo event = concurrentEventQueue
+                            .poll(QUEUE_POLL_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS);
+                        if (event != null) held.add(event);
+                    } catch (InterruptedException e) {
+                        // Shutdown or saving back on, either way the held events get written next time round
+                    }
+                    concurrentEventQueue.drainTo(held);
+                    if (held.size() >= MAX_HELD_EVENTS) {
+                        heldTooMany = true;
+                        LOG.warn(
+                            "{} has held {} events while world saving was off, so it writes them now. A backup taken "
+                                + "while saving is still off may get a copy of its database that is being written to.",
+                            getLoggerName(),
+                            held.size());
+                    }
+                    continue;
+                }
+                holdingEvents = false;
+
+                // Older than anything still queued
+                while (!held.isEmpty() && !abandonQueue) {
+                    List<EventInfo> batch = held.subList(0, Math.min(MAX_EVENTS_PER_BATCH, held.size()));
+                    buffer.addAll(batch);
+                    batch.clear();
+                    writeBatch(buffer);
+                }
+
                 if (pruneRequested) {
                     pruneRequested = false;
                     nextPruneTime = 0;
@@ -465,7 +514,8 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
                 try {
                     event = concurrentEventQueue.poll(pollTimeout, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
-                    // Shutdown wakes the thread this way, whatever's still queued is written below
+                    // Shutdown or world saving changing wakes the thread this way, whatever's still queued is written
+                    // below
                     event = null;
                 }
 
@@ -496,6 +546,7 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
 
         } finally {
             isRunning = false;
+            holdingEvents = false;
             // Errors aren't caught above but still end up here
             if (!shuttingDownDatabaseThread) failure = "its worker stopped" + (death != null ? ": " + death : "");
         }
@@ -928,6 +979,28 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
         PlayerIDs.close();
 
         loggersStarted = false;
+        // Next world starts with saving on
+        worldSavingOff = false;
+    }
+
+    // Server thread, every tick. /save-off and backup mods turn saving off in every dimension, so the overworld is
+    // enough
+    public static void checkWorldSaving() {
+        WorldServer overworld = DimensionManager.getWorld(0);
+        boolean off = overworld != null && overworld.levelSaving;
+        if (off == worldSavingOff) return;
+
+        worldSavingOff = off;
+        // Backups start copying straight away, so workers don't finish waiting on the queue first
+        for (GenericLogger<?> logger : TemporaLoggerManager.getLoggerList()) {
+            if (logger.started && logger.queueWorkerThread != null) logger.queueWorkerThread.interrupt();
+        }
+        if (off) {
+            LOG.info(
+                "World saving is off (a backup or /save-off), Tempora holds new events in memory until it's back on.");
+        } else {
+            LOG.info("World saving is back on, Tempora is writing the events it held.");
+        }
     }
 
     private void closeAfterFailedStart() {

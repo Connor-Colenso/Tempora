@@ -278,6 +278,21 @@ public class LoggerDatabase {
         }
     }
 
+    // Moves everything in the -wal into the .db and empties the -wal, so the .db alone has every event. Worker thread,
+    // before world saving goes off for a backup. Never throws, a failed one only means the backup copies a -wal too
+    void checkpoint() {
+        try (Statement st = dbConnection.createStatement();
+            ResultSet rs = st.executeQuery("PRAGMA wal_checkpoint(TRUNCATE);")) {
+            if (rs.next() && rs.getInt(1) != 0) {
+                LOG.info(
+                    "{} could not empty its -wal before world saving went off, a lookup was reading it.",
+                    logger.getLoggerName());
+            }
+        } catch (SQLException e) {
+            LOG.warn("Could not checkpoint {} before world saving went off.", logger.getLoggerName(), e);
+        }
+    }
+
     public Connection getDBConn() {
         return dbConnection;
     }
