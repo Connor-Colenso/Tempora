@@ -28,6 +28,7 @@ import org.sqlite.SQLiteErrorCode;
 
 import com.colen.tempora.Tempora;
 import com.colen.tempora.loggers.generic.column.ColumnDef;
+import com.colen.tempora.utils.DatabaseUtils;
 import com.colen.tempora.utils.TextFold;
 import com.colen.tempora.utils.TimeUtils;
 
@@ -38,6 +39,8 @@ public class LoggerDatabase {
 
     // Old events get deleted this many at a time so pruning never holds up writes for long
     private static final int PRUNE_BATCH_SIZE = 5_000;
+    // SQLite's own default
+    private static final int DEFAULT_AUTOCHECKPOINT_PAGES = 1000;
 
     private String oldestDataCutoff;
     private long oldestDataMilliseconds; // From oldestDataCutoff when the db opens
@@ -278,19 +281,38 @@ public class LoggerDatabase {
         }
     }
 
-    // Moves everything in the -wal into the .db and empties the -wal, so the .db alone has every event. Worker thread,
-    // before world saving goes off for a backup. Never throws, a failed one only means the backup copies a -wal too
-    void checkpoint() {
-        try (Statement st = dbConnection.createStatement();
-            ResultSet rs = st.executeQuery("PRAGMA wal_checkpoint(TRUNCATE);")) {
-            if (rs.next() && rs.getInt(1) != 0) {
-                LOG.info(
-                    "{} could not empty its -wal before world saving went off, a lookup was reading it.",
-                    logger.getLoggerName());
+    // While world saving is off for a backup. Empties the -wal into the .db, then stops SQLite copying anything more
+    // into it, so the .db doesn't change while it's copied. Events keep going into the -wal, and a copy of that cut off
+    // part way still opens, SQLite ignores the unfinished end. Worker thread, never throws
+    void freezeCheckpoints() {
+        try (Statement st = dbConnection.createStatement()) {
+            try (ResultSet rs = st.executeQuery("PRAGMA wal_checkpoint(TRUNCATE);")) {
+                if (rs.next() && rs.getInt(1) != 0) {
+                    LOG.info(
+                        "{} could not empty its -wal as world saving went off, a lookup was reading it.",
+                        logger.getLoggerName());
+                }
             }
+            st.execute("PRAGMA wal_autocheckpoint = 0;");
         } catch (SQLException e) {
-            LOG.warn("Could not checkpoint {} before world saving went off.", logger.getLoggerName(), e);
+            LOG.warn("Could not stop checkpoints for {} as world saving went off.", logger.getLoggerName(), e);
         }
+    }
+
+    // Back to SQLite's default, the next commit moves what built up in the -wal into the .db
+    void thawCheckpoints() {
+        try (Statement st = dbConnection.createStatement()) {
+            st.execute("PRAGMA wal_autocheckpoint = " + DEFAULT_AUTOCHECKPOINT_PAGES + ";");
+        } catch (SQLException e) {
+            LOG.warn("Could not turn checkpoints back on for {}.", logger.getLoggerName(), e);
+        }
+    }
+
+    long walBytes() {
+        return DatabaseUtils.databaseDir()
+            .resolve(logger.getLoggerName() + ".db-wal")
+            .toFile()
+            .length();
     }
 
     public Connection getDBConn() {

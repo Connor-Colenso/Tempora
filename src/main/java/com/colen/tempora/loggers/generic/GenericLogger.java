@@ -80,12 +80,10 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
     private static volatile boolean loggersStarted;
 
     // Overworld's levelSaving, set by /save-off and by backup mods (ServerUtilities) while they copy the world. Workers
-    // write nothing then, so a backup gets whole dbs with an empty -wal instead of files changing under it
+    // stop SQLite checkpointing then, so the .db stays put while a backup copies it (see freezeCheckpoints)
     private static volatile boolean worldSavingOff;
-    // Whether the worker is holding events for that right now
-    private volatile boolean holdingEvents;
-    // Past this many held it writes anyway, so a /save-off nobody undoes can't fill the memory
-    private static final int MAX_HELD_EVENTS = 200_000;
+    // Past this the -wal gets checkpointed anyway, so a /save-off nobody undoes can't fill the disk
+    private static final long MAX_FROZEN_WAL_BYTES = 2L * 1024 * 1024 * 1024;
 
     // Why this logger can't store events right now, null if it can. Set by the worker, announceFailures tells ops from
     // the server thread since the worker can't safely send chat
@@ -457,56 +455,38 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
 
     private void queueLoop() {
         List<EventInfo> buffer = new ArrayList<>(MAX_EVENTS_PER_BATCH);
-        // Events that came in while world saving was off, oldest first
-        List<EventInfo> held = new ArrayList<>();
-        boolean heldTooMany = false;
         // Due straight away so a server that was down a while catches up on old data first
         long nextPruneTime = 0;
+        boolean frozen = false;
+        // Set when the -wal got too big while frozen, stays thawed till saving goes back on
+        boolean walTooBig = false;
         Exception death = null;
 
         try {
             while (!abandonQueue) {
-                if (!worldSavingOff) heldTooMany = false;
-                if (worldSavingOff && !heldTooMany && !shuttingDownDatabaseThread) {
-                    if (!holdingEvents) {
-                        // Whatever's in the -wal goes into the .db now, nothing else gets written till saving is back
-                        databaseManager.checkpoint();
-                        holdingEvents = true;
-                    }
-                    // Keeps emptying the queue into memory, a full queue would freeze the server
-                    try {
-                        EventInfo event = concurrentEventQueue
-                            .poll(QUEUE_POLL_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS);
-                        if (event != null) held.add(event);
-                    } catch (InterruptedException e) {
-                        // Shutdown or saving back on, either way the held events get written next time round
-                    }
-                    concurrentEventQueue.drainTo(held);
-                    if (held.size() >= MAX_HELD_EVENTS) {
-                        heldTooMany = true;
-                        LOG.warn(
-                            "{} has held {} events while world saving was off, so it writes them now. A backup taken "
-                                + "while saving is still off may get a copy of its database that is being written to.",
-                            getLoggerName(),
-                            held.size());
-                    }
-                    continue;
+                if (!worldSavingOff) walTooBig = false;
+                boolean freeze = worldSavingOff && !walTooBig && !shuttingDownDatabaseThread;
+                if (freeze != frozen) {
+                    if (freeze) databaseManager.freezeCheckpoints();
+                    else databaseManager.thawCheckpoints();
+                    frozen = freeze;
                 }
-                holdingEvents = false;
-
-                // Older than anything still queued
-                while (!held.isEmpty() && !abandonQueue) {
-                    List<EventInfo> batch = held.subList(0, Math.min(MAX_EVENTS_PER_BATCH, held.size()));
-                    buffer.addAll(batch);
-                    batch.clear();
-                    writeBatch(buffer);
+                if (frozen && databaseManager.walBytes() > MAX_FROZEN_WAL_BYTES) {
+                    walTooBig = true;
+                    LOG.warn(
+                        "{}'s -wal passed {} MB while world saving was off, so it goes back into the database now. A "
+                            + "backup still running may copy it while it changes.",
+                        getLoggerName(),
+                        MAX_FROZEN_WAL_BYTES / (1024 * 1024));
+                    continue;
                 }
 
                 if (pruneRequested) {
                     pruneRequested = false;
                     nextPruneTime = 0;
                 }
-                boolean pruneDue = System.currentTimeMillis() >= nextPruneTime;
+                // Not while frozen, deleting only grows the -wal
+                boolean pruneDue = !frozen && System.currentTimeMillis() >= nextPruneTime;
                 // Don't wait for events while there's old data to prune or when shutting down
                 long pollTimeout = pruneDue || shuttingDownDatabaseThread ? 0 : QUEUE_POLL_TIMEOUT_MILLISECONDS;
 
@@ -546,7 +526,6 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
 
         } finally {
             isRunning = false;
-            holdingEvents = false;
             // Errors aren't caught above but still end up here
             if (!shuttingDownDatabaseThread) failure = "its worker stopped" + (death != null ? ": " + death : "");
         }
@@ -997,9 +976,9 @@ public abstract class GenericLogger<EventInfo extends GenericEventInfo> {
         }
         if (off) {
             LOG.info(
-                "World saving is off (a backup or /save-off), Tempora holds new events in memory until it's back on.");
+                "World saving is off (a backup or /save-off), Tempora's databases stay as they are until it's back on.");
         } else {
-            LOG.info("World saving is back on, Tempora is writing the events it held.");
+            LOG.info("World saving is back on, Tempora's databases take in what was logged meanwhile.");
         }
     }
 
