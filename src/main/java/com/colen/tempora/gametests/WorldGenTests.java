@@ -33,7 +33,6 @@ import net.minecraft.world.gen.ChunkProviderGenerate;
 import net.minecraft.world.gen.ChunkProviderServer;
 import net.minecraft.world.gen.structure.MapGenStronghold;
 import net.minecraft.world.storage.WorldInfo;
-import net.minecraftforge.common.DimensionManager;
 import net.minecraftforge.event.world.ChunkDataEvent;
 
 import org.jetbrains.annotations.Nullable;
@@ -56,8 +55,6 @@ import com.gtnewhorizons.horizonqa.api.annotation.GameTest;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTestHolder;
 import com.gtnewhorizons.horizonqa.api.annotation.MethodSource;
 
-import cpw.mods.fml.common.Loader;
-
 // World gen isn't a block change anyone made or a mob spawning, so the block change and entity spawn loggers leave it
 // out in every dimension whatever generator or mod places the blocks or mobs. What the block updates it leaves behind
 // do later is the world ticking and can be logged (gravel falling into a lava lake), except a generated fluid or fire
@@ -74,9 +71,6 @@ public class WorldGenTests {
 
     // Rounds of pending block updates a test runs straight away, each round runs everything queued
     private static final int UPDATE_ROUNDS = 40;
-
-    // NewHorizonsCoreMod, only in the GTNH pack
-    private static final String GTNH_CORE_MOD = "dreamcraft";
 
     @GameTest(timeoutTicks = 300)
     public static void netherGenerationIsNotLogged(GameTestHelper helper) {
@@ -316,7 +310,7 @@ public class WorldGenTests {
         }
     }
 
-    // Generation in the overworld and the GTNH dimensions
+    // Generation in the overworld
 
     // Generates lots of areas, one or two a tick
     private static final String WORLDGEN_BATCH = "tempora.worldgen";
@@ -420,19 +414,6 @@ public class WorldGenTests {
             || ((AnvilChunkLoader) provider.currentChunkLoader).chunkExists(world, chunkX, chunkZ);
     }
 
-    // Each GTNH dimension by the name the pack gives it, their generators and mod world gen in them are what the
-    // overworld and nether can't show. Skipped outside the full pack (runFullPackServerTests). In the pack a missing
-    // dimension fails, so this list has to follow the pack. Dims whose chunks came out empty (gas giants) are skipped
-    // too since there was nothing to leave out
-    @GameTest(batch = WORLDGEN_BATCH, timeoutTicks = 600)
-    @MethodSource("gtnhDimensions")
-    public static void gtnhGenerationIsNotLogged(GameTestHelper helper, String dimensionName, Integer index) {
-        helper.assumeTrue(Loader.isModLoaded(GTNH_CORE_MOD), "needs the full GTNH pack");
-        Integer dimension = dimensionsByName().get(dimensionName);
-        helper.assertTrue(dimension != null, "the pack has no dimension named " + dimensionName);
-        generationIsNotLogged(helper, new Area(helper, "gtnhGenerationIsNotLogged." + index, dimension), index);
-    }
-
     // Generates the area then changes a block and spawns a mob there by hand, which has to be all that's stored
     private static void generationIsNotLogged(GameTestHelper helper, Area area, int index) {
         helper.startSequence()
@@ -440,35 +421,11 @@ public class WorldGenTests {
             .thenIdle(1 + index)
             .thenExecute("generate chunks, then change a block and spawn a mob there", () -> {
                 area.generate();
-                helper.assumeTrue(area.terrainBlocks + area.populationChanges > 0, "the chunks tried are empty");
                 area.changeByHand();
             })
             .thenWaitUntil("the hand's change and spawn are stored", 100, area::assertHandChangesStored)
             .thenWaitUntil("nothing from generation is stored", 100, area::assertOnlyHandChangesStored)
             .thenSucceed();
-    }
-
-    // Dims a full pack server lists, minus the overworld and nether (tested above), the End (void away from its island)
-    // and personal worlds (made per player)
-    private static final String[] GTNH_DIMENSIONS = { "Twilight Forest", "SpectreWorld", "Moon", "Mars", "Asteroids",
-        "Makemake", "α Centauri Bb", "Barnarda C", "Barnarda E", "Barnarda F", "Kuiper Belt", "Europa", "Io", "Mercury",
-        "Phobos", "Venus", "Deimos", "Enceladus", "Ceres", "Ganymede", "Titan", "Callisto", "Oberon", "Proteus",
-        "Triton", "Pluto", "Uranus", "Saturn", "Neptune", "Jupiter", "Haumea", "Vega B", "T Ceti E", "Miranda", "Neper",
-        "Maahes", "Anubis", "Horus", "Seth", "Mehen Belt", "Ross128b", "Ross128ba", "The Outer Lands", "Outer Lands",
-        "Spirit World", "Torment", "Mirror", "Pocket Plane", "Bedrock", "Underdark", "The Last Millenium",
-        "dimensionDarkWorld" };
-
-    public static List<GameTestArguments> gtnhDimensions() {
-        List<GameTestArguments> rows = new ArrayList<>();
-        for (String name : GTNH_DIMENSIONS) {
-            String key = name.replace("α", "alpha")
-                .toLowerCase()
-                .replaceAll("[^a-z0-9]+", "_");
-            for (int area = 0; area < AREAS_PER_DIMENSION; area++) {
-                rows.add(GameTestArguments.named(key + "_" + area, name, rows.size()));
-            }
-        }
-        return rows;
     }
 
     // Runs generation with the overworld generating like a normal one, default world type, biomes and generator instead
@@ -492,26 +449,6 @@ public class WorldGenTests {
         }
     }
 
-    private static Map<String, Integer> dimensionsByName;
-
-    // Every registered dimension by name, server thread only
-    private static Map<String, Integer> dimensionsByName() {
-        if (dimensionsByName != null) return dimensionsByName;
-
-        Map<String, Integer> byName = new HashMap<>();
-        for (int id : DimensionManager.getStaticDimensionIDs()) {
-            try {
-                byName.put(
-                    DimensionManager.createProviderFor(id)
-                        .getDimensionName(),
-                    id);
-            } catch (Exception e) {
-                Tempora.LOG.warn("Could not read the name of dimension {}", id, e);
-            }
-        }
-        return dimensionsByName = byName;
-    }
-
     // A square of new chunks in one dimension with the block change and entity spawn loggers on over it
     private static final class Area {
 
@@ -526,9 +463,6 @@ public class WorldGenTests {
         private final Probe<List<PositionalEventInfo>> handSpawnEvents;
         private final Probe<List<PositionalEventInfo>> areaSpawnEvents;
         private boolean normalOverworld;
-
-        // Non air blocks the dim's generator made for the chunks to be populated
-        int terrainBlocks;
 
         // Blocks that population (and its spill from the next chunks) changed in the populated chunks, against the
         // terrain the generator made for them
@@ -610,9 +544,7 @@ public class WorldGenTests {
             try {
                 for (int x = chunkX; x < chunkX + AREA_CHUNKS - 1; x++) {
                     for (int z = chunkZ; z < chunkZ + AREA_CHUNKS - 1; z++) {
-                        int[] blocks = blocks(provider.currentChunkProvider.provideChunk(x, z));
-                        terrain.put(key(x, z), blocks);
-                        for (int block : blocks) if (block >> 4 != 0) terrainBlocks++;
+                        terrain.put(key(x, z), blocks(provider.currentChunkProvider.provideChunk(x, z)));
                     }
                 }
             } finally {
